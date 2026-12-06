@@ -1,0 +1,34 @@
+{
+  "expo": {
+    "name": "Syncora",
+    "slug": "syncora",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "splash": {
+      "image": "./assets/splash.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#0B0E1A"
+    },
+    "android": {
+      "package": "com.syncora.app",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#0B0E1A"
+      }
+    },
+    "plugins": [
+      "expo-video",
+      ["expo-audio", { "microphonePermission": false }],
+      [
+        "expo-media-library",
+        {
+          "photosPermission": "Syncora आपके बनाए चित्र और वीडियो गैलरी में सेव करेगा।",
+          "savePhotosPermission": "Syncora आपके बनाए चित्र और वीडियो गैलरी में सेव करेगा।",
+          "isAccessMediaLocationEnabled": false
+        }
+      ]
+    ]
+  }
+}
