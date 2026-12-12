@@ -42,6 +42,27 @@ function detectCuts(scores, opts) {
   return cuts;
 }
 
+/**
+ * हलचल के पल: तस्वीर अचानक बदलने के शिखर (कट के पास वाले छोड़कर)। आवाज़ जोड़ने के लिए अच्छे सही-बैठने के बिंदु।
+ * @returns {{t:number, strength:number}[]} समय के क्रम में, ज़्यादा से ज़्यादा `max`
+ */
+function detectMoments(scores, cuts, opts) {
+  const max = (opts && opts.max) || 40, minGap = (opts && opts.minGap) || 0.6;
+  if (!scores || scores.length < 3) return [];
+  const vals = scores.map((x) => x.score).slice().sort((a, b) => a - b);
+  const med = vals[Math.floor(vals.length / 2)] || 0;
+  const thr = Math.max(0.012, med * 4);
+  const cand = [];
+  for (let i = 1; i < scores.length - 1; i++) {
+    const v = scores[i].score;
+    if (v >= thr && v >= scores[i - 1].score && v > scores[i + 1].score && !(cuts || []).some((c) => Math.abs(c - scores[i].t) < 0.5)) cand.push(scores[i]);
+  }
+  cand.sort((a, b) => b.score - a.score);
+  const keep = [];
+  for (const c of cand) { if (keep.length < max && keep.every((k) => Math.abs(k.t - c.t) >= minGap)) keep.push(c); }
+  return keep.sort((a, b) => a.t - b.t).map((c) => ({ t: Math.round(c.t * 100) / 100, strength: Math.round(c.score * 1000) / 1000 }));
+}
+
 function motionLabel(mean) {
   if (mean < 0.004) return 'static';
   if (mean < 0.03) return 'slow';
@@ -133,6 +154,8 @@ function buildReport(o) {
     ' | original audio: ' + (o.hasAudio ? 'yes' : 'no'));
   if (o.universeLabel) L.push('Content universe chosen by the creator: ' + o.universeLabel);
   L.push('Cuts detected: ' + o.cuts.length + ' (automatic, may miss dissolves)');
+  if (o.cuts.length) L.push('Cut times (exact): ' + o.cuts.map((c) => (Math.round(c * 10) / 10) + 's').join(', '));
+  if (o.moments && o.moments.length) L.push('MOTION PEAKS (moments where the picture suddenly moves/changes, good sync points for hits, whooshes and footsteps; exact seconds): ' + o.moments.map((m) => m.t + 's').join(', '));
   L.push('NOTE: "audio activity" = any sound louder than ' + SILENCE_DB + ' dB. It can be voice, music or noise; this report cannot tell them apart.');
   L.push('NOTE: "motion" is how much the picture changes between frames (static/slow/medium/fast). A moving camera also counts as motion.');
   L.push('');
@@ -166,6 +189,6 @@ function buildReport(o) {
 }
 
 module.exports = {
-  SILENCE_DB, SILENCE_MIN, buildSceneScanArgs, buildSilenceArgs, parseSceneScores, detectCuts, motionLabel,
+  detectMoments, SILENCE_DB, SILENCE_MIN, buildSceneScanArgs, buildSilenceArgs, parseSceneScores, detectCuts, motionLabel,
   buildScenes, parseSilence, activeSegments, coverage, pickFrameTimes, sheetLayout, chunk, buildReport,
 };

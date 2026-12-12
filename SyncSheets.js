@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { View, Image, Text } from 'react-native';
 import { captureRef } from 'react-native-view-shot';
-import { formatTime } from '../core/cues';
+import { formatTimeP } from '../core/cues';
 
 const ROWS_PER_SHEET = 4;
 const CELL_H = 200;
@@ -41,13 +41,13 @@ export default function SyncSheets({ rows, waveW, onDone, onError }) {
         <View key={si} collapsable={false} ref={(r) => { refs.current[si] = r; }} style={{ width: total, backgroundColor: '#000', marginBottom: 10 }}>
           {sh.map((r) => (
             <View key={r.n} style={{ marginBottom: 10 }}>
-              <Text style={{ color: '#fff', fontSize: 15, fontWeight: '700', paddingHorizontal: 4 }}>#{r.n} · cue {formatTime(r.t)} · {r.file}</Text>
+              <Text style={{ color: '#fff', fontSize: 15, fontWeight: '700', paddingHorizontal: 4 }}>#{r.n} · cue {formatTimeP(r.t)} · {r.file}</Text>
               <View style={{ flexDirection: 'row' }}>
                 {r.frames.map((f, i) => (
                   <View key={i} style={{ width: cellW, height: CELL_H, marginRight: i < 2 ? 4 : 0 }}>
                     <Image source={{ uri: f.uri }} style={{ width: cellW, height: CELL_H }} resizeMode="cover" onLoad={one} onError={one} />
                     <View style={{ position: 'absolute', left: 0, bottom: 0, backgroundColor: 'rgba(0,0,0,0.75)', paddingHorizontal: 5 }}>
-                      <Text style={{ color: i === 1 ? '#ff6b6b' : '#fff', fontSize: 14, fontWeight: '700' }}>{formatTime(f.t)}</Text>
+                      <Text style={{ color: i === 1 ? '#ff6b6b' : '#fff', fontSize: 14, fontWeight: '700' }}>{formatTimeP(f.t)}</Text>
                     </View>
                   </View>
                 ))}
@@ -55,8 +55,8 @@ export default function SyncSheets({ rows, waveW, onDone, onError }) {
               <View style={{ width: total, height: 80, backgroundColor: '#0b1220', marginTop: 4 }}>
                 {r.wave ? <Image source={{ uri: r.wave }} style={{ width: total, height: 80 }} resizeMode="stretch" onLoad={one} onError={one} /> : null}
                 <View style={{ position: 'absolute', left: Math.round(((r.t - r.t0) / 3) * total) - 1, top: 0, width: 2, height: 80, backgroundColor: '#ff3b3b' }} />
-                <Text style={{ position: 'absolute', left: 4, top: 2, color: '#7aa', fontSize: 11 }}>{formatTime(r.t0)}</Text>
-                <Text style={{ position: 'absolute', right: 4, top: 2, color: '#7aa', fontSize: 11 }}>{formatTime(r.t0 + 3)}</Text>
+                <Text style={{ position: 'absolute', left: 4, top: 2, color: '#7aa', fontSize: 11 }}>{formatTimeP(r.t0)}</Text>
+                <Text style={{ position: 'absolute', right: 4, top: 2, color: '#7aa', fontSize: 11 }}>{formatTimeP(r.t0 + 3)}</Text>
               </View>
             </View>
           ))}

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { View, Text, TouchableOpacity, StatusBar, AppState, ActivityIndicator, Alert } from 'react-native';
+import { View, Text, TouchableOpacity, StatusBar, AppState, ActivityIndicator, Alert, PermissionsAndroid, Platform } from 'react-native';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import AnalyzeScreen from './src/ui/AnalyzeScreen';
 import LibraryScreen from './src/ui/LibraryScreen';
@@ -92,6 +92,13 @@ function Main() {
     const t = setTimeout(flush, 500);
     return () => clearTimeout(t);
   }, [cur, flush]);
+  // Android 13+: पृष्ठभूमि के काम का नोटिफ़िकेशन दिखाने की अनुमति (न दें तब भी काम चलता है, बस नोटिफ़िकेशन नहीं दिखता)
+  useEffect(() => {
+    if (Platform.OS !== 'android' || Platform.Version < 33) return;
+    PermissionsAndroid.check('android.permission.POST_NOTIFICATIONS')
+      .then((ok) => (ok ? null : PermissionsAndroid.request('android.permission.POST_NOTIFICATIONS')))
+      .catch(() => {});
+  }, []);
   useEffect(() => {
     const sub = AppState.addEventListener('change', (s) => { if (s !== 'active') flush(); });
     return () => sub.remove();

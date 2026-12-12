@@ -12,7 +12,7 @@ function reportFromProject(p, library) {
     width: p.info.width, height: p.info.height, fps: p.info.fps,
     hasAudio: p.info.hasAudio,
     universeLabel: (UNIVERSES[p.universe] || UNIVERSES.cinematic).label,
-    cuts: an.cuts, scenes, silences: an.silences,
+    cuts: an.cuts, moments: an.moments || [], scenes, silences: an.silences,
     sheets: p.sheetTimes || [],
     transcript: p.transcript || '',
     notes: p.notes || {},

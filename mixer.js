@@ -37,6 +37,38 @@ const TRIM_SILENCE = 'silenceremove=start_periods=1:start_threshold=-50dB:start_
 // छोटी फ़ाइल को दोहराना (लगभग 60 सेकंड तक की फ़ाइल पूरी दोहराई जाती है); चुप्पी कटने के बाद दोहराते हैं
 const LOOP = 'aloop=loop=-1:size=2646000';
 
+
+/** Tone / space / pitch effects for one cue (all plain ffmpeg filters, nothing special needed). */
+function fxFilters(c, forTail) {
+  const f = c.fx || {};
+  const out = [];
+  if (f.pitch) {
+    const r = Math.pow(2, f.pitch / 12);
+    out.push('asetrate=' + Math.round(44100 * r), 'aresample=44100', ...atempoChain(1 / r));
+  }
+  let low = f.lowcut, high = f.highcut, rev = f.reverb || 0, vol = 0;
+  if (f.distance > 0) { // दूर की आवाज़: ऊँचे सुर घटते हैं, ज़ोर घटता है, गूँज बढ़ती है
+    high = Math.min(high || 16000, 12000 - 9000 * f.distance);
+    vol = -12 * f.distance;
+    rev = Math.max(rev, 0.15 + 0.35 * f.distance);
+  }
+  if (low) out.push('highpass=f=' + n(low));
+  if (high) out.push('lowpass=f=' + n(high));
+  if (f.bass) out.push('bass=g=' + n(f.bass) + ':f=110');
+  if (f.treble) out.push('treble=g=' + n(f.treble) + ':f=4500');
+  if (f.comp) out.push('acompressor=threshold=0.1:ratio=4:attack=5:release=80:makeup=2');
+  if (rev > 0 || f.echo > 0) {
+    if (forTail) out.push('apad=pad_dur=1.5');
+    if (rev > 0) out.push('aecho=0.8:0.88:40|70|110:' + n(0.5 * rev) + '|' + n(0.35 * rev) + '|' + n(0.25 * rev));
+    if (f.echo > 0) out.push('aecho=0.8:0.8:320:' + n(0.6 * f.echo));
+  }
+  if (f.pan) {
+    const a = f.pan > 0 ? 1 - f.pan : 1, b = f.pan < 0 ? 1 + f.pan : 1;
+    out.push('pan=stereo|c0=' + n(a) + '*c0|c1=' + n(b) + '*c1');
+  }
+  return { filters: out, volDb: vol };
+}
+
 function cueFilter(c, idx, D, phoneMode, trimSilence) {
   const p = [AFMT];
   if (c.from > 0) p.push('atrim=start=' + n(c.from), 'asetpts=PTS-STARTPTS');
@@ -46,12 +78,15 @@ function cueFilter(c, idx, D, phoneMode, trimSilence) {
   const hasLen = c.type !== 'sfx' || c.end != null;
   const L = hasLen ? Math.max(0.05, Math.min(c.end == null ? D : c.end, D) - c.start) : null;
   if (L != null) p.push('atrim=0:' + n(L), 'asetpts=PTS-STARTPTS');
+  if (c.fx && c.fx.reverse) p.push('areverse');
+  const fxr = fxFilters(c, L == null);
+  p.push(...fxr.filters);
   if (c.fadeIn > 0) p.push('afade=t=in:st=0:d=' + n(L != null ? Math.min(c.fadeIn, L) : c.fadeIn));
   if (c.fadeOut > 0 && L != null) {
     const d = Math.min(c.fadeOut, L);
     p.push('afade=t=out:st=' + n(L - d) + ':d=' + n(d));
   }
-  const db = c.volumeDb + (phoneMode ? phoneAdjustDb(c) : 0);
+  const db = c.volumeDb + (c.gainDb || 0) + fxr.volDb + (phoneMode ? phoneAdjustDb(c) : 0);
   p.push('volume=' + n(db) + 'dB');
   const ms = Math.round(c.start * 1000);
   if (ms > 0) p.push('adelay=' + ms + '|' + ms);
@@ -114,7 +149,7 @@ function buildMixArgs(o) {
   let tail = final.length === 1 ? '[' + final[0] + ']anull'
     : final.map((l) => '[' + l + ']').join('') + 'amix=inputs=' + final.length + ':duration=longest:dropout_transition=0,volume=' + final.length;
   tail += ',alimiter=limit=0.9:level=0';
-  if (normalize) tail += ',loudnorm=I=-16:TP=-1.5:LRA=11';
+  if (normalize) tail += ',loudnorm=I=' + (isFinite(o.lufs) ? Math.max(-30, Math.min(-8, o.lufs)) : -16) + ':TP=-1.5:LRA=11';
   tail += ',aresample=48000[aout]';
   filters.push(tail);
 

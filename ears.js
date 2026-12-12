@@ -67,7 +67,17 @@ function parseEars(text, centroidText) {
   let ps = 0, pn = 0;
   for (let i = first; i <= last; i++) { ps += pw(w[i].db); pn++; }
   const peak = w[pi].t + 0.005;
+  // "find": मज़बूत पल (सबसे तेज़ से 12 dB के अंदर के स्थानीय शिखर, कम से कम 0.4 s की दूरी पर)
+  const cand = [];
+  for (let i = Math.max(first, 1); i <= Math.min(last, sm.length - 2); i++) {
+    if (sm[i] >= sm[i - 1] && sm[i] > sm[i + 1] && sm[i] >= peakDb - 12) cand.push(i);
+  }
+  cand.sort((a, b) => sm[b] - sm[a]);
+  const keep = [];
+  cand.forEach((i) => { if (keep.length < 4 && keep.every((j) => Math.abs(j - i) >= 40)) keep.push(i); });
+  const moments = keep.sort((a, b) => a - b).map((i) => r2(w[i].t));
   return {
+    moments,
     duration: r2(w[w.length - 1].t + 0.01),
     lead: r2(lead), audibleEnd: r2(audibleEnd),
     peak: r2(peak), peakAfterLead: r2(Math.max(0, peak - lead)),
@@ -99,6 +109,17 @@ function describeEars(e, type) {
   parts.push('avg ' + e.avgDb + ' dB');
   const b = brightness(e.centroid);
   if (b) parts.push(b);
+  if (len >= 1 && e.moments && e.moments.length > 1) parts.push('strong moments at ' + e.moments.map((m) => r2(Math.max(0, m - e.lead)) + 's').join(', ') + ' after start (use "from" to start at one)');
+  // किस काम के लिए ठीक है (AI के लिए सीधा सुझाव)
+  let use = '';
+  if (len >= 8) use = 'long bed: can be looped under a scene';
+  else if (type === 'sfx' || len < 8) {
+    const shape = len > 0 && e.peakAfterLead < len * 0.25 ? 'hit' : (e.peakAfterLead > len * 0.6 ? 'swell' : 'mid-peak');
+    if (shape === 'hit') use = 'sharp hit: put the hit exactly on the visual moment (anchor=peak)';
+    else if (shape === 'swell') use = 'builds up: its loudest point comes late, so let it END on the visual moment (anchor=peak)';
+    else use = 'peaks in the middle: use anchor=peak to land the peak on the moment';
+  }
+  if (use) parts.push('-> ' + use);
   return parts.join(', ');
 }
 

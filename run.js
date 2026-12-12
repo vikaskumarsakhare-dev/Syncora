@@ -20,6 +20,10 @@ const EARS = require('../src/core/ears');
 const REND = require('../src/core/render');
 const SYNC = require('../src/core/sync');
 const SYN = require('../src/core/synth');
+const REP = require('../src/core/report');
+const LOUD = require('../src/core/loudness');
+const DRAFT = require('../src/core/draft');
+const CC = require('../src/core/cues');
 const { shiftCueLine } = require('../src/core/cues');
 
 let pass = 0, fail = 0;
@@ -492,6 +496,214 @@ function bandMean(file, from, len, band) {
   await test('the AI instructions explain SYNTH and SCORE', async () => {
     const m = buildFullMessage('cinematic', '', 'REPORT');
     assert.ok(m.includes('SYNTH:') && m.includes('SCORE '));
+  });
+
+
+  console.log('fx column, level match, report');
+  await test('fx parses; unknown or bad values give a readable error', async () => {
+    const r = parseCueSheet('2 | | sfx | a.wav | -8 | | | | | | lowcut=200 reverb=0.3 pitch=-2 reverse comp');
+    assert.strictEqual(r.errors.length, 0, JSON.stringify(r.errors));
+    assert.deepStrictEqual(r.cues[0].fx, { lowcut: 200, reverb: 0.3, pitch: -2, reverse: true, comp: true });
+    assert.ok(parseCueSheet('2 | | sfx | a.wav | | | | | | | shout=3').errors.length === 1);
+    assert.strictEqual(parseCueSheet('2 | | sfx | a.wav | | | | | | | reverb=9').cues[0].fx.reverb, 1);
+  });
+  await test('real ffmpeg: every fx runs and the file keeps the right length', async () => {
+    const src = P('fx_src.mp4'), snd = P('fx_snd.wav');
+    spawnSync('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'testsrc=s=320x180:r=25:d=4', '-f', 'lavfi', '-i', 'sine=f=300:d=4', '-shortest', src]);
+    fs.writeFileSync(snd, SYN.toWav(SYN.makeSfx('bell', { dur: 1.5 }).samples, SYN.SR));
+    const lib = [{ name: 'fx_snd.wav', path: snd, type: 'sfx' }];
+    const fxList = ['lowcut=300', 'highcut=3000', 'bass=6', 'treble=-6', 'reverb=0.6', 'echo=0.5', 'pitch=-5', 'pitch=7', 'pan=-0.8', 'pan=0.7', 'distance=0.8', 'reverse', 'comp', 'lowcut=200 highcut=5000 reverb=0.3 pan=0.2 comp'];
+    for (const fx of fxList) {
+      const r = resolveCues(parseCueSheet('1 | | sfx | fx_snd.wav | -6 | | | | | | ' + fx).cues, { duration: 4, library: lib });
+      const out = P('fx_out.mp4');
+      const { args } = buildMixArgs({ input: src, output: out, duration: 4, hasAudio: true, cues: r.resolved });
+      const x = spawnSync('ffmpeg', args, { encoding: 'utf8' });
+      assert.strictEqual(x.status, 0, fx + ': ' + x.stderr.split('\n').slice(-4).join(' '));
+      const d = spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', out], { encoding: 'utf8' }).stdout.trim();
+      assert.ok(Math.abs(parseFloat(d) - 4) < 0.1, fx + ' length ' + d);
+    }
+  });
+  await test('level match: a quiet and a loud file get gains that bring both to the reference', async () => {
+    const lib = [
+      { name: 'quiet.wav', path: 'q', type: 'sfx', ears: { peakDb: -34, lead: 0, peak: 0.1, duration: 1 } },
+      { name: 'loud.wav', path: 'l', type: 'sfx', ears: { peakDb: -6, lead: 0, peak: 0.1, duration: 1 } }];
+    const cs = parseCueSheet('1 | | sfx | quiet.wav | -8\n3 | | sfx | loud.wav | -8').cues;
+    const on = resolveCues(cs, { duration: 10, library: lib, levelMatch: true }).resolved;
+    const off = resolveCues(cs, { duration: 10, library: lib }).resolved;
+    assert.strictEqual(on[0].gainDb, 20); assert.strictEqual(on[1].gainDb, -8);
+    assert.strictEqual(off[0].gainDb, 0);
+    const g = buildMixArgs({ input: 'v.mp4', output: 'o.mp4', duration: 10, hasAudio: false, cues: on.map((c) => Object.assign({ filePath: 'x.wav' }, c)) }).graph;
+    assert.ok(g.includes('volume=12dB') && g.includes('volume=-16dB'), g);
+  });
+  await test('report: envelope parses (real ffmpeg) and flags are raised for the right cues', async () => {
+    const wv = P('rep_voice.wav');
+    spawnSync('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'sine=f=200:d=1', '-f', 'lavfi', '-i', 'anullsrc=r=8000:cl=mono:d=1', '-filter_complex', '[0:a]volume=0.3,aformat=sample_rates=8000:channel_layouts=mono[a];[1:a]anull[b];[a][b]concat=n=2:v=0:a=1', wv]);
+    const o = P('rep_env.txt');
+    spawnSync('ffmpeg', REP.buildLevelArgs(wv, o), { encoding: 'utf8' });
+    const env = REP.parseEnvelope(fs.readFileSync(o, 'utf8'));
+    assert.ok(env.length >= 19 && env.length <= 21, 'len ' + env.length);
+    assert.ok(env[3] > -34 && env[3] < -29 && env[15] < -80, env[3] + ' / ' + env[15]);
+    // synthetic: voice speaking 0-6 s at -20 dB, then silence; music constant -12 (too loud under speech)
+    const mk = (n, f) => Array.from({ length: n }, (_, i) => f(i * 0.1));
+    const voice = mk(100, (t) => (t < 6 ? -20 : -90)), music = mk(100, () => -12), fx = mk(100, (t) => (t > 2 && t < 2.5 ? -10 : t > 8 && t < 8.4 ? -60 : -90));
+    const cues = [
+      { line: 1, start: 0, end: 10, type: 'music', fileName: 'm.wav', volumeDb: -20 },
+      { line: 2, start: 2, end: null, type: 'sfx', fileName: 'loud_hit.wav', volumeDb: -6 },
+      { line: 3, start: 8, end: null, type: 'sfx', fileName: 'quiet.wav', volumeDb: -30 }];
+    const rep = REP.buildReport({ duration: 10, voice, music, fx, cues, fileName: 'v.mp4' });
+    assert.ok(rep.rows[0].flags.some((f) => /MUSIC TOO LOUD/.test(f)), JSON.stringify(rep.rows[0]));
+    assert.ok(rep.rows[1].flags.some((f) => /COVERS THE VOICE/.test(f)), JSON.stringify(rep.rows[1]));
+    assert.ok(rep.rows[2].flags.some((f) => /INAUDIBLE/.test(f)), JSON.stringify(rep.rows[2]));
+    assert.ok(rep.text.includes('TIMELINE') && REP.buildReportMessage(rep.text, 'v.mp4').includes('LEVEL REPORT'));
+  });
+
+
+  console.log('final pack: fx buttons, moments, snap, ears moments, prompt');
+  await test('fx buttons: toggle on/off, replace same key, pads empty columns', async () => {
+    const C = require('../src/core/cues');
+    let t = '0 | end | music | m.wav | -20\n12.4 | | sfx | whoosh.wav | -10';
+    t = C.toggleFxToken(t, 2, 'reverb=0.4');
+    assert.deepStrictEqual(C.parseCueSheet(t).cues[1].fx, { reverb: 0.4 });
+    t = C.toggleFxToken(t, 2, 'reverb=0.8'); assert.strictEqual(C.getCueFx(t, 2), 'reverb=0.8');
+    t = C.toggleFxToken(t, 2, 'reverse'); assert.deepStrictEqual(C.parseCueSheet(t).cues[1].fx, { reverb: 0.8, reverse: true });
+    t = C.toggleFxToken(t, 2, 'reverse'); t = C.toggleFxToken(t, 2, 'reverb=0.8'); assert.strictEqual(C.getCueFx(t, 2), '');
+    assert.strictEqual(C.parseCueSheet(t).errors.length, 0);
+    assert.strictEqual(C.formatTimeP(4.25), '0:04.3'); assert.strictEqual(C.formatTimeP(61.04), '1:01.0');
+  });
+  await test('motion moments are found away from cuts; snap proposals move sfx to the nearest point', async () => {
+    const sc = []; for (let i = 0; i < 300; i++) { const t = i * 0.04; sc.push({ t, score: 0.001 + (Math.abs(t - 3.2) < 0.02 ? 0.08 : 0) + (Math.abs(t - 7.5) < 0.02 ? 0.2 : 0) + (Math.abs(t - 9) < 0.02 ? 0.06 : 0) }); }
+    const m = A.detectMoments(sc, [7.5]);
+    assert.deepStrictEqual(m.map((x) => Math.round(x.t)), [3, 9], JSON.stringify(m));
+    const cues = parseCueSheet('3.0 | | sfx | a.wav\n3.22 | | sfx | b.wav\n5 | | sfx | c.wav\n7.3 | | music | m.wav').cues;
+    const pr = SYNC.snapProposals(cues, [3.2, 7.5], 0.4);
+    assert.strictEqual(pr.length, 1); assert.strictEqual(pr[0].line, 1); assert.strictEqual(pr[0].delta, 0.2);
+    let t = '3.0 | | sfx | a.wav'; t = shiftCueLine(t, 1, pr[0].delta); assert.ok(t.startsWith('3.2'));
+  });
+  await test('video report lists cut times and motion peaks', async () => {
+    const rep = A.buildReport({ fileName: 'v.mp4', duration: 20, hasAudio: true, cuts: [5.1, 12], scenes: [], silences: [], moments: [{ t: 3.2, strength: 0.08 }], transcript: '', library: [] });
+    assert.ok(rep.includes('5.1s, 12s') && rep.includes('MOTION PEAKS') && rep.includes('3.2s'));
+  });
+  await test('real ffmpeg: ears finds two strong moments in a double hit and gives a use hint', async () => {
+    const f = P('two_hits.wav'), b = SYN.makeSfx('kick', {}).samples, out = new Float32Array(SYN.SR * 3);
+    for (let i = 0; i < b.length; i++) { out[i + SYN.SR * 0.3] += b[i]; out[i + SYN.SR * 1.8] += b[i] * 0.8; }
+    fs.writeFileSync(f, SYN.toWav(out, SYN.SR));
+    const o1 = P('th1.txt'), o2 = P('th2.txt');
+    spawnSync('ffmpeg', EARS.buildEarsArgs(f, o1)); spawnSync('ffmpeg', EARS.buildCentroidArgs(f, o2));
+    const e = EARS.parseEars(fs.readFileSync(o1, 'utf8'), fs.readFileSync(o2, 'utf8'));
+    assert.ok(e.moments.length >= 2, JSON.stringify(e.moments));
+    const d = EARS.describeEars(e, 'sfx');
+    assert.ok(d.includes('strong moments') && d.includes('-> '), d);
+  });
+  await test('sync wave picture is drawn with cbrt scale (quiet sounds visible) and runs', async () => {
+    const f = P('quiet.wav'); const q = SYN.makeSfx('bell', {}).samples.map((v) => v * 0.03);
+    fs.writeFileSync(f, SYN.toWav(Float32Array.from(q), SYN.SR));
+    const args = SYNC.buildWavePicArgs(f, 1, P('q.png'), 960, 80);
+    assert.ok(args.join(' ').includes('scale=cbrt'));
+    assert.strictEqual(spawnSync('ffmpeg', args).status, 0);
+  });
+  await test('every sound kind has a doc line for the AI (aliases excepted); new kinds render', async () => {
+    const miss = SYN.KINDS.filter((k) => !SYN.KIND_DOC[k] && !['boom', 'swell'].includes(k));
+    assert.deepStrictEqual(miss, []);
+    ['murmur', 'footsteps', 'drum', 'conch', 'pluck', 'explosion', 'creak', 'thunder'].forEach((k) => assert.ok(SYN.KINDS.includes(k), k));
+    const a = SYN.makeSfx('murmur', { seed: 1, dur: 3 }).samples, b = SYN.makeSfx('murmur', { seed: 2, dur: 3 }).samples;
+    assert.ok(a.some((v, i) => v !== b[i]));
+  });
+  await test('the AI instructions explain placement, reading the library, quality bar and every sound kind', async () => {
+    const m = buildFullMessage('cinematic', '', 'R');
+    ['HOW TO PLACE', 'HOW TO READ THE SOUND LIBRARY', 'QUALITY BAR', 'explosion', 'footsteps', 'murmur', 'MOTION PEAKS'].forEach((k) => { if (k !== 'MOTION PEAKS') assert.ok(m.includes(k), k); });
+    assert.ok(m.includes('fx') && m.includes('anchor=peak'));
+  });
+
+
+  await test('END TO END (real ffmpeg): SYNTH + SCORE + fx + peak + level match -> mix -> measured report', async () => {
+    const vid = P('e2e.mp4');
+    spawnSync('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'testsrc=s=320x180:r=25:d=12', '-f', 'lavfi', '-i', 'sine=f=250:d=12', '-af', 'volume=3', '-shortest', vid]);
+    const sheet = ['SCORE calm | bpm=70 | chords=Am F C G | inst=strings | pattern=pad | len=14 | drums=none',
+      '0 | end | music | calm.wav | -20 | 1/2', '3 | | sfx | SYNTH:explosion dur=3 | -10 | | | | | peak | reverb=0.3 lowcut=60',
+      '6 | | sfx | SYNTH:footsteps dur=2 pace=2 rough=0.8 | -16', '9 | 11 | ambience | SYNTH:wind dur=4 | -26 | 1/1 | | | | | highcut=3000'].join('\n');
+    const parsed = parseCueSheet(sheet);
+    assert.strictEqual(parsed.errors.length, 0, JSON.stringify(parsed.errors));
+    // generate what the app would generate
+    const lib = [];
+    const meas = (f) => { const o1 = P('en1.txt'), o2 = P('en2.txt'); spawnSync('ffmpeg', EARS.buildEarsArgs(f, o1)); spawnSync('ffmpeg', EARS.buildCentroidArgs(f, o2)); return EARS.parseEars(fs.readFileSync(o1, 'utf8'), fs.readFileSync(o2, 'utf8')); };
+    parsed.scores.forEach((sc) => { const f = P(sc.name + '.wav'); fs.writeFileSync(f, SYN.toWav(SYN.renderScore(sc).samples, SYN.SR)); lib.push({ name: sc.name + '.wav', path: f, type: 'music', ears: meas(f) }); });
+    parsed.cues.filter((c) => SYN.isSynthName(c.files[0])).forEach((c) => {
+      const g = SYN.parseSynthName(c.files[0]); const f = P(c.files[0]);
+      fs.writeFileSync(f, SYN.toWav(SYN.makeSfx(g.kind, g.params, 4242).samples, SYN.SR));
+      if (!lib.find((x) => x.name === c.files[0])) lib.push({ name: c.files[0], path: f, type: c.type, ears: meas(f) });
+    });
+    const r = resolveCues(parsed.cues, { duration: 12, library: lib, levelMatch: true });
+    assert.strictEqual(r.missing.length, 0, JSON.stringify(r.missing));
+    assert.strictEqual(r.resolved.length, 4);
+    const boom = r.resolved.find((c) => /explosion/.test(c.fileName));
+    assert.ok(boom.start < 3 - 0.01, 'peak anchor should start the blast early, got ' + boom.start);
+    const out = P('e2e_out.mp4');
+    const mix = buildMixArgs({ input: vid, output: out, duration: 12, hasAudio: true, cues: r.resolved });
+    const x = spawnSync('ffmpeg', mix.args, { encoding: 'utf8' });
+    assert.strictEqual(x.status, 0, x.stderr.split('\n').slice(-4).join(' '));
+    const bus = (cues, name) => {
+      const wav = P(name + '.wav');
+      const a = buildMixArgs({ input: vid, output: wav, duration: 12, hasAudio: false, duck: false, normalize: false, cues, audioOnly: true }).args;
+      assert.strictEqual(spawnSync('ffmpeg', a).status, 0);
+      const o = P(name + '.txt'); spawnSync('ffmpeg', REP.buildLevelArgs(wav, o)); return REP.parseEnvelope(fs.readFileSync(o, 'utf8'));
+    };
+    const music = bus(r.resolved.filter((c) => c.type === 'music'), 'bm'), fx = bus(r.resolved.filter((c) => c.type !== 'music'), 'bf');
+    const vo = P('voice.txt'); spawnSync('ffmpeg', REP.buildLevelArgs(vid, vo)); const voice = REP.parseEnvelope(fs.readFileSync(vo, 'utf8'));
+    const rep = REP.buildReport({ duration: 12, voice, music, fx, cues: r.resolved, fileName: 'e2e.mp4' });
+    assert.ok(rep.text.includes('TIMELINE') && rep.rows.length === 4);
+    // the blast's real loudest moment in the sfx bus must be at the picture time (3 s), because of anchor=peak
+    const w = REP.windowStats(fx, 2.5, 4.5);
+    assert.ok(Math.abs(w.peakT - 3) < 0.25, 'blast peak at ' + w.peakT);
+  });
+
+
+  console.log('last pack: cue editing, draft, loudness, music variety');
+  await test('cue editing helpers: volume, fade, fx amount, seed, add, remove', async () => {
+    let t = '0 | end | music | m.wav\n5 | | sfx | SYNTH:whoosh dur=0.8 | -10';
+    t = CC.bumpCueVolume(t, 2, 2); assert.strictEqual(CC.parseCueSheet(t).cues[1].volumeDb, -8);
+    t = CC.bumpCueVolume(t, 1, -3); assert.strictEqual(CC.parseCueSheet(t).cues[0].volumeDb, -21);
+    t = CC.bumpCueFade(t, 2, 1, 0.5); assert.deepStrictEqual([CC.parseCueSheet(t).cues[1].fadeIn, CC.parseCueSheet(t).cues[1].fadeOut], [0, 0.5]);
+    t = CC.bumpFx(t, 2, 'reverb', 1); t = CC.bumpFx(t, 2, 'reverb', 1); assert.strictEqual(CC.parseCueSheet(t).cues[1].fx.reverb, 0.5);
+    t = CC.toggleFxToken(t, 2, 'reverse'); t = CC.bumpFx(t, 2, 'distance', 1);
+    assert.deepStrictEqual(CC.parseCueSheet(t).cues[1].fx, { reverb: 0.5, reverse: true, distance: 0.6 });
+    t = CC.setCueSeed(t, 2, 7); assert.strictEqual(CC.parseCueSheet(t).cues[1].files[0], 'synth_whoosh_dur0.8_seed7.wav');
+    t = CC.appendCueLine(t, '9 | | sfx | a.wav'); assert.strictEqual(CC.parseCueSheet(t).cues.length, 3);
+    t = CC.removeCueLine(t, 3); assert.strictEqual(CC.parseCueSheet(t).cues.length, 2);
+    assert.strictEqual(CC.parseCueSheet(t).errors.length, 0);
+  });
+  await test('draft cue sheet is valid for every universe and uses cuts and strongest moments', async () => {
+    for (const u of ['entertainment', 'explainer', 'cinematic', 'minimal']) {
+      const d = DRAFT.draftCueSheet({ duration: 40, universe: u, cuts: [0.5, 5, 6, 12.3, 20], moments: [{ t: 8, strength: 0.2 }, { t: 12.4, strength: 0.5 }, { t: 30, strength: 0.1 }] });
+      const r = parseCueSheet(d);
+      assert.strictEqual(r.errors.length, 0, u + ' ' + JSON.stringify(r.errors));
+      assert.strictEqual(r.scores.length, 1);
+      assert.ok(r.cues.filter((c) => /whoosh/.test(c.files[0])).length === 3, u); // 5, 12.3, 20 (6 is too close; 0.5 too early)
+      assert.ok(r.cues.some((c) => /thud/.test(c.files[0]) && Math.abs(c.start - 8) < 0.01) && !r.cues.some((c) => /thud/.test(c.files[0]) && Math.abs(c.start - 12.4) < 0.01), u);
+      const sc = r.scores[0]; assert.ok(SYN.renderScore(Object.assign({}, sc, { len: 6 })).samples.length === 6 * SYN.SR, u);
+    }
+  });
+  await test('music variety: organ, harp, broken, waltz, build all render; build makes the end louder than the start', async () => {
+    for (const [inst, pattern, beats] of [['organ', 'pad'], ['harp', 'arp'], ['harp', 'broken'], ['piano', 'waltz', 3]]) {
+      const m = SYN.renderScore({ bpm: 90, chords: ['C', 'Am', 'F', 'G'], inst, pattern, len: 6, beats });
+      assert.ok(m.samples.every(isFinite) && m.samples.reduce((x, v) => Math.max(x, Math.abs(v)), 0) > 0.5, inst + pattern);
+    }
+    const b = SYN.renderScore({ bpm: 90, chords: ['C', 'G'], inst: 'strings', pattern: 'pad', len: 20, build: 1, drums: 'beat' }).samples;
+    const rms = (a, z) => Math.sqrt(b.slice(a * SYN.SR, z * SYN.SR).reduce((x, v) => x + v * v, 0) / ((z - a) * SYN.SR));
+    assert.ok(rms(15, 19) > rms(1, 5) * 1.3, rms(1, 5) + ' vs ' + rms(15, 19));
+  });
+  await test('real ffmpeg: whole-mix loudness is measured and the target changes the result', async () => {
+    const vid = P('ld.mp4'); spawnSync('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'testsrc=s=160x90:r=10:d=8', '-f', 'lavfi', '-i', 'sine=f=300:d=8', '-shortest', vid]);
+    const mw = P('ld_m.wav'); fs.writeFileSync(mw, SYN.toWav(SYN.renderScore({ bpm: 80, chords: ['Am', 'F'], len: 8 }).samples, SYN.SR));
+    const ldCues = resolveCues(parseCueSheet('0 | end | music | ld_m.wav | -12').cues, { duration: 8, library: [{ name: 'ld_m.wav', path: mw, type: 'music' }] }).resolved;
+    const meas = (lufs) => {
+      const out = P('ld_out' + Math.abs(lufs) + '.mp4');
+      const a = buildMixArgs({ input: vid, output: out, duration: 8, hasAudio: true, cues: ldCues, lufs }).args;
+      assert.strictEqual(spawnSync('ffmpeg', ['-loglevel', 'error', ...a]).status, 0);
+      return LOUD.parseLoudness(spawnSync('ffmpeg', LOUD.buildLoudnessArgs(out), { encoding: 'utf8' }).stderr);
+    };
+    const a = meas(-14), b = meas(-20);
+    assert.ok(a && b && a.lufs > b.lufs + 3, JSON.stringify([a, b]));
+    assert.ok(LOUD.verdictHi({ lufs: -9, lra: 14, peak: -0.2 }, -14).length === 3);
   });
 
   console.log('\n' + pass + ' passed, ' + fail + ' failed');

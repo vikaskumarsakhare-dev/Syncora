@@ -2,10 +2,16 @@
 // This default is a maintained fork with the same API as ffmpeg-kit-react-native (not tested by the author).
 // If you pick another fork, change just this import line:
 import { FFmpegKit, FFprobeKit, ReturnCode } from '@nikhil-cephei/ffmpeg-kit-react-native';
+import * as BG from './background';
 
 /** Run ffmpeg with an argument array (no shell, so no quoting problems). */
-export function run(args, opts) {
+export async function run(args, opts) {
   const o = opts || {};
+  await BG.begin(o.label || 'वीडियो/आवाज़ पर काम चल रहा है'); // पृष्ठभूमि में भी चलता रहे
+  try { return await runInner(args, o); } finally { BG.end(); }
+}
+
+function runInner(args, o) {
   return new Promise((resolve) => {
     let keep = [];
     let tail = [];
@@ -26,7 +32,7 @@ export function run(args, opts) {
       (stats) => {
         if (o.onProgress && o.durationSec) {
           const t = stats.getTime() / 1000;
-          if (t >= 0) o.onProgress(Math.min(1, t / o.durationSec));
+          if (t >= 0) { o.onProgress(Math.min(1, t / o.durationSec)); BG.progress(Math.min(1, t / o.durationSec), o.label); }
         }
       }
     );

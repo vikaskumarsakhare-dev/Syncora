@@ -4,16 +4,22 @@ import * as Clipboard from 'expo-clipboard';
 import * as MediaLibrary from 'expo-media-library';
 import * as Sharing from 'expo-sharing';
 import { useVideoPlayer, VideoView } from 'expo-video';
+import { Linking } from 'react-native';
 import { Card, H, Sub, Btn, Chip, C } from './theme';
 import FolderCard from './FolderCard';
-import { parseCueSheet, resolveCues, shiftCueLine, formatTime } from '../core/cues';
+import { parseCueSheet, resolveCues, shiftCueLine, formatTime, formatTimeP, toggleFxToken, getCueFx, parseFx, bumpCueVolume, bumpCueFade, bumpFx, removeCueLine, appendCueLine, setCueSeed } from '../core/cues';
 import { SIZES, ENCODERS, buildRenderArgs, targetSize } from '../core/render';
-import { pickSyncRows, frameTimes, buildWavePicArgs, buildSyncMessage } from '../core/sync';
+import { pickSyncRows, frameTimes, buildWavePicArgs, buildSyncMessage, snapProposals } from '../core/sync';
 import SyncSheets from './SyncSheets';
 import { extractFrames } from '../native/media';
+import { makeLevelReport } from '../native/reportNative';
+import { buildReportMessage } from '../core/report';
+import { draftCueSheet } from '../core/draft';
+import { buildLoudnessArgs, parseLoudness, verdictHi } from '../core/loudness';
 import { buildMixArgs } from '../core/mixer';
 import { findCandidates } from '../core/autofetch';
 import { run } from '../native/ffmpeg';
+import * as BG from '../native/background';
 import { toPath, remove, cacheDir } from '../native/fs';
 import { DEFAULT_MIX, projectDir, copyIntoProject } from '../native/projects';
 import { pickAndAdd, addFromOpenverse } from '../native/pickers';
@@ -38,11 +44,12 @@ function slug(text) {
 }
 const readable = (name) => String(name).replace(/\.[a-z0-9]{2,4}$/i, '').replace(/[_-]+/g, ' ');
 const TYPE_HI = { music: 'संगीत', ambience: 'वातावरण', sfx: 'SFX' };
+const FX_CHIPS = [['दूर की', 'distance=0.6'], ['गूँज', 'reverb=0.4'], ['भारी', 'bass=6'], ['पतली', 'lowcut=300'], ['नरम', 'highcut=5000'], ['चमकीली', 'treble=5'], ['उलटी', 'reverse'], ['बराबर', 'comp'], ['बाएँ', 'pan=-0.7'], ['दाएँ', 'pan=0.7'], ['नीची', 'pitch=-3'], ['ऊँची', 'pitch=3']];
 
-function computeCheck(text, p, lib) {
+function computeCheck(text, p, lib, levelMatch) {
   const parsed = parseCueSheet(text);
   const duration = p.info ? p.info.duration : 600;
-  const r = resolveCues(parsed.cues, { duration, library: lib });
+  const r = resolveCues(parsed.cues, { duration, library: lib, levelMatch: !!levelMatch });
   const seen = new Set();
   const missing = r.missing.filter((m) => { const k = m.name.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; });
   const seenF = new Set();
@@ -64,8 +71,8 @@ export default function MixScreen({ project: p, setProject, projectId, library, 
   const setAutoRes = (v) => setM({ autoRes: v });
   const markChecked = () => setM({ checked: true });
   const check = useMemo(
-    () => (M.checked && M.text.trim() ? computeCheck(M.text, p, library) : null),
-    [M.checked, M.text, library, p.info], // eslint-disable-line react-hooks/exhaustive-deps
+    () => (M.checked && M.text.trim() ? computeCheck(M.text, p, library, M.level !== false) : null),
+    [M.checked, M.text, library, p.info, M.level], // eslint-disable-line react-hooks/exhaustive-deps
   );
 
   const [busy, setBusy] = useState(false);
@@ -75,6 +82,7 @@ export default function MixScreen({ project: p, setProject, projectId, library, 
   const [working, setWorking] = useState('');
   const [playing, setPlaying] = useState('');
   const [seek, setSeek] = useState(null);
+  const [fxOpen, setFxOpen] = useState(0);
   const scrollRef = useRef(null);
   const [syncBusy, setSyncBusy] = useState('');
   const [syncRows, setSyncRows] = useState(null);
@@ -130,7 +138,8 @@ export default function MixScreen({ project: p, setProject, projectId, library, 
     setWorking(''); setAutoBusy('');
     return items;
   }
-  async function makeGenerated() {
+  function makeGenerated(...a) { return BG.keepAlive('आवाज़ें बन रही हैं', () => makeGeneratedImpl(...a)); }
+  async function makeGeneratedImpl() {
     stopPreview();
     try {
       let items = await loadLibrary();
@@ -141,7 +150,8 @@ export default function MixScreen({ project: p, setProject, projectId, library, 
   }
 
   // हर आवाज़ मिलते ही सूची में ✓ लग जाता है; पूरे इंतज़ार की ज़रूरत नहीं
-  async function autoAll() {
+  function autoAll(...a) { return BG.keepAlive('आवाज़ें खोज रहा हूँ', () => autoAllImpl(...a)); }
+  async function autoAllImpl() {
     if (!text.trim()) return;
     stopPreview();
     setAutoRes([]);
@@ -209,7 +219,8 @@ export default function MixScreen({ project: p, setProject, projectId, library, 
     if (!ok) Alert.alert('सुनाई नहीं जा सकी', 'यह फ़ाइल चल नहीं पाई।');
   }
 
-  async function mix() {
+  function mix(...a) { return BG.keepAlive('मिक्स बन रहा है', () => mixImpl(...a)); }
+  async function mixImpl() {
     if (!p.videoPath || !p.info || p.videoMissing) { Alert.alert('पहले वीडियो चुनें', 'पहले टैब में वीडियो चुनिए।'); return; }
     if (!check || !check.resolved.length) { Alert.alert('कोई आवाज़ तैयार नहीं', 'कम से कम एक आवाज़ मिलनी चाहिए। "जाँचो" दबाइए और आवाज़ें जोड़िए।'); return; }
     stopPreview();
@@ -219,13 +230,13 @@ export default function MixScreen({ project: p, setProject, projectId, library, 
       const cues = await stageCues(check.resolved); // सिर्फ़ मिली हुई आवाज़ें; जो नहीं मिलीं वे छूट जाती हैं
       const { args } = buildMixArgs({
         input: p.videoPath, output: toPath(outUri), duration: p.info.duration, hasAudio: p.info.hasAudio,
-        cues, duck, normalize, phoneMode: phone, trimSilence: trim,
+        cues, duck, normalize, phoneMode: phone, trimSilence: trim, lufs: M.lufs || -16,
       });
-      const res = await run(args, { durationSec: p.info.duration, onProgress: setProgress });
+      const res = await run(args, { durationSec: p.info.duration, onProgress: setProgress, label: 'मिक्स बन रहा है' });
       if (res.ok) {
         if (M.outUri && M.outUri !== outUri) await remove(M.outUri);
         if (M.renderUri) await remove(M.renderUri); // पुराना रेंडर नई मिक्स से मेल नहीं खाता
-        setM({ outUri, showMixed: true, renderUri: null, renderLabel: '' });
+        setM({ outUri, showMixed: true, renderUri: null, renderLabel: '', loud: null });
       }
       else setErr('मिक्स नहीं हो सका। आख़िरी संदेश:\n' + res.logs.split('\n').slice(-6).join('\n'));
     } catch (e) { setErr(e.message || String(e)); }
@@ -247,6 +258,60 @@ export default function MixScreen({ project: p, setProject, projectId, library, 
   const shareOut = () => shareFile(out);
 
 
+
+  function toggleFx(line, token) { setM({ text: toggleFxToken(M.text, line, token), syncSheets: null }); }
+  // हलचल/कट के पल पर cue खिसकाने के सुझाव
+  const snapPoints = p.analysis ? (p.analysis.cuts || []).concat((p.analysis.moments || []).map((m) => m.t)) : [];
+  const snaps = check ? snapProposals(check.parsed.cues, snapPoints, 0.4) : [];
+  function applySnaps() {
+    let t = M.text;
+    snaps.forEach((x) => { t = shiftCueLine(t, x.line, x.delta); });
+    setM({ text: t, syncSheets: null });
+  }
+
+  // ---- cue संपादन: ज़ोर, fade, fx की मात्रा, दूसरा रूप, हटाना, जोड़ना ----
+  const [addOpen, setAddOpen] = useState(false);
+  const [addTime, setAddTime] = useState('');
+  const [addFilter, setAddFilter] = useState('');
+  const edit = (fn) => setM({ text: fn(M.text), syncSheets: null });
+  function removeCue(line) {
+    Alert.alert('यह cue हटाएँ?', 'लाइन ' + line + ' cue sheet से हट जाएगी।', [
+      { text: 'नहीं', style: 'cancel' },
+      { text: 'हटाओ', style: 'destructive', onPress: () => { setFxOpen(0); edit((t) => removeCueLine(t, line)); } },
+    ]);
+  }
+  function addCueFrom(item) {
+    const t = parseFloat(String(addTime).replace(',', '.'));
+    if (!isFinite(t) || t < 0) { Alert.alert('समय चाहिए', 'पहले समय सेकंड में लिखिए, जैसे 12.4'); return; }
+    const type = item.type || 'sfx';
+    const line = Math.round(t * 10) / 10 + ' | ' + (type === 'sfx' ? '' : 'end') + ' | ' + type + ' | ' + item.name;
+    setM({ text: appendCueLine(M.text, line), checked: true, syncSheets: null });
+    setAddOpen(false);
+  }
+  function draftFirst() {
+    if (!p.analysis || !p.info) return;
+    const make = () => setM({ text: draftCueSheet({ duration: p.info.duration, universe: p.universe, cuts: p.analysis.cuts || [], moments: p.analysis.moments || [] }), checked: false, syncSheets: null });
+    if (M.text.trim()) Alert.alert('मौजूदा cue sheet बदल दें?', 'मसौदा आपकी लिखी हुई cue sheet की जगह ले लेगा।', [{ text: 'नहीं', style: 'cancel' }, { text: 'हाँ, बदलो', onPress: make }]);
+    else make();
+  }
+
+  // ---- पूरी मिक्स की आवाज़ का स्तर (LUFS) ----
+  const [loudBusy, setLoudBusy] = useState(false);
+  async function measureLoud() {
+    if (!out) return;
+    setLoudBusy(true);
+    try {
+      const r = await run(buildLoudnessArgs(toPath(out)));
+      const m = parseLoudness(r.logs);
+      if (!m) throw new Error('स्तर नहीं पढ़ा जा सका');
+      setM({ loud: m });
+    } catch (e) { Alert.alert('स्तर नहीं नापा जा सका', e.message || String(e)); }
+    setLoudBusy(false);
+  }
+  async function shareImage(u) {
+    try { await Sharing.shareAsync(u, { mimeType: 'image/jpeg' }); } catch (e) { Alert.alert('शेयर नहीं हुआ', e.message || String(e)); }
+  }
+
   // ---- cue का समय थोड़ा आगे/पीछे करना ----
   const step = M.nudge || 0.25;
   function nudge(line, dir) {
@@ -258,7 +323,8 @@ export default function MixScreen({ project: p, setProject, projectId, library, 
   }
 
   // ---- sync-check चित्र: हर आवाज़ के लिए 3 फ्रेम + तरंग ----
-  async function makeSync() {
+  function makeSync(...a) { return BG.keepAlive('जाँच के चित्र बन रहे हैं', () => makeSyncImpl(...a)); }
+  async function makeSyncImpl() {
     if (!check || !p.info || p.videoMissing) return;
     const sfx = check.resolved.filter((c) => c.type === 'sfx');
     if (!sfx.length) { Alert.alert('कोई SFX नहीं', 'जाँचने के लिए कम से कम एक SFX cue चाहिए।'); return; }
@@ -273,6 +339,7 @@ export default function MixScreen({ project: p, setProject, projectId, library, 
       });
       const r = await run(args, { durationSec: p.info.duration });
       if (!r.ok) throw new Error('तरंग नहीं बन सकी: ' + r.logs.split('\n').slice(-3).join(' '));
+      const stamp = Date.now().toString(36);
       const picks = pickSyncRows(sfx, M.text.split(/\r?\n/), p.info.duration, 36);
       const rows = [];
       for (let i = 0; i < picks.length; i++) {
@@ -280,7 +347,7 @@ export default function MixScreen({ project: p, setProject, projectId, library, 
         setSyncBusy('चित्र बना रहा हूँ ' + (i + 1) + '/' + picks.length + '…');
         const frames = await extractFrames(p.videoUri, frameTimes(pk.t, p.info.duration));
         if (frames.length < 3) continue;
-        const png = cacheDir + 'syncora_w' + pk.n + '.png';
+        const png = cacheDir + 'syncora_w' + stamp + '_' + pk.n + '.png'; // हर बार नया नाम, ताकि पुरानी तस्वीर cache से न आए
         const rw = await run(buildWavePicArgs(toPath(wav), pk.t, toPath(png), 960, 80));
         rows.push(Object.assign({}, pk, { frames, wave: rw.ok ? png : null }));
       }
@@ -320,13 +387,33 @@ export default function MixScreen({ project: p, setProject, projectId, library, 
     Alert.alert('कॉपी हो गया', 'AI में पहले चित्र जोड़िए, फिर यह संदेश चिपकाइए। जवाब में जो सुधरी लाइनें आएँ उन्हें ऊपर cue sheet में बदल दीजिए।');
   }
 
+
+  // ---- आवाज़ की रिपोर्ट (AI के लिए): बोली/संगीत/SFX का ज़ोर और हर cue की जाँच ----
+  const [repBusy, setRepBusy] = useState('');
+  function makeReport(...a) { return BG.keepAlive('आवाज़ की रिपोर्ट बन रही है', () => makeReportImpl(...a)); }
+  async function makeReportImpl() {
+    if (!check || !check.resolved.length || !p.info || p.videoMissing) return;
+    stopPreview();
+    try {
+      setRepBusy('शुरू कर रहा हूँ…');
+      const rep = await makeLevelReport(p, check.resolved, { trim }, setRepBusy);
+      setM({ prevFlags: M.reportText ? M.reportFlags : null, reportText: rep.text, reportFlags: rep.flags, reportRows: rep.rows, flagHistory: (M.flagHistory || []).concat([rep.flags]).slice(-8) });
+    } catch (e) { Alert.alert('रिपोर्ट नहीं बनी', e.message || String(e)); }
+    setRepBusy('');
+  }
+  async function copyReport() {
+    await Clipboard.setStringAsync(buildReportMessage(M.reportText, p.fileName || 'video'));
+    Alert.alert('कॉपी हो गया', 'इसे AI में चिपकाइए। जवाब में जो सुधरी लाइनें आएँ उन्हें ऊपर cue sheet में बदल दीजिए।');
+  }
+
   // ---- रेंडर: चुने हुए साइज़ और fps में MP4 ----
   const rSize = M.rSize || '1080';
   const rFps = M.rFps === undefined ? 30 : M.rFps;
   const sizeInfo = SIZES.find((k) => k.key === rSize) || SIZES[1];
   const target = p.info && p.info.width ? targetSize(p.info.width, p.info.height, sizeInfo.short) : null;
   const upscale = !!(p.info && p.info.width && Math.min(p.info.width, p.info.height) < sizeInfo.short - 2);
-  async function render() {
+  function render(...a) { return BG.keepAlive('रेंडर हो रहा है', () => renderImpl(...a)); }
+  async function renderImpl() {
     if (!out || !p.info) return;
     stopPreview();
     setRBusy(true); setRProg(0); setRErr('');
@@ -339,7 +426,7 @@ export default function MixScreen({ project: p, setProject, projectId, library, 
           input: toPath(out), output: toPath(dest), srcW: p.info.width, srcH: p.info.height, srcFps: p.info.fps,
           short: sizeInfo.short, fps: rFps || null, encoder: enc, hasAudio: p.info.hasAudio,
         });
-        const r = await run(res.args, { durationSec: p.info.duration, onProgress: setRProg });
+        const r = await run(res.args, { durationSec: p.info.duration, onProgress: setRProg, label: 'रेंडर हो रहा है' });
         if (r.ok) { ok = true; used = enc; break; }
         last = r.logs.split('\n').slice(-5).join('\n');
         setRProg(0);
@@ -386,6 +473,8 @@ export default function MixScreen({ project: p, setProject, projectId, library, 
           <View style={{ width: 8 }} />
           <View style={{ flex: 1 }}><Btn label="जाँचो" onPress={recheck} disabled={!text.trim()} /></View>
         </View>
+        {p.analysis ? <Btn kind="ghost" label="बिना AI के पहला मसौदा बनाओ" onPress={draftFirst} /> : null}
+        {p.analysis ? <Sub>मसौदे में संगीत, हर कट पर whoosh और सबसे तेज़ हलचल पर हल्की थाप आती है। यह सिर्फ़ शुरुआत है, AI से बेहतर बनवाइए।</Sub> : null}
       </Card>
 
       <FolderCard library={library} setLibrary={setLibrary} />
@@ -419,16 +508,114 @@ export default function MixScreen({ project: p, setProject, projectId, library, 
           </View>
           {check.parsed.cues.slice(0, 80).map((c) => (
             <View key={c.line} style={{ marginTop: 6, paddingTop: 6, borderTopWidth: 1, borderColor: C.border }}>
-              <Text style={{ color: C.text, fontSize: 13 }} numberOfLines={1}>{formatTime(c.start)} · {TYPE_HI[c.type] || c.type} · {c.files[0]}</Text>
+              <Text style={{ color: C.text, fontSize: 13 }} numberOfLines={1}>{formatTimeP(c.start)} · {TYPE_HI[c.type] || c.type} · {c.files[0]}</Text>
+              {getCueFx(M.text, c.line) ? <Text style={{ color: C.accent, fontSize: 12 }}>fx: {getCueFx(M.text, c.line)}</Text> : null}
               <View style={{ flexDirection: 'row' }}>
                 <Btn small kind="ghost" label="◀" onPress={() => nudge(c.line, -1)} />
                 <View style={{ width: 6 }} />
                 <Btn small kind="ghost" label="▶" onPress={() => nudge(c.line, 1)} />
                 <View style={{ width: 6 }} />
                 <Btn small label="▶ देखो" onPress={() => watch(c.start)} disabled={!shownUri} />
+                <View style={{ width: 6 }} />
+                <Btn small kind="ghost" label={fxOpen === c.line ? 'बदलो ▲' : 'बदलो ▼'} onPress={() => setFxOpen(fxOpen === c.line ? 0 : c.line)} />
               </View>
+              {fxOpen === c.line ? (
+                <View style={{ marginTop: 6 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap' }}>
+                    <Text style={{ color: C.sub, fontSize: 12, marginRight: 6 }}>ज़ोर {Math.round(c.volumeDb * 10) / 10} dB</Text>
+                    <Btn small kind="ghost" label="−1" onPress={() => edit((t) => bumpCueVolume(t, c.line, -1))} />
+                    <View style={{ width: 6 }} />
+                    <Btn small kind="ghost" label="+1" onPress={() => edit((t) => bumpCueVolume(t, c.line, 1))} />
+                  </View>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', marginTop: 4 }}>
+                    <Text style={{ color: C.sub, fontSize: 12, marginRight: 6 }}>fade शुरू {c.fadeIn} s</Text>
+                    <Btn small kind="ghost" label="−" onPress={() => edit((t) => bumpCueFade(t, c.line, 0, -0.5))} />
+                    <View style={{ width: 4 }} />
+                    <Btn small kind="ghost" label="+" onPress={() => edit((t) => bumpCueFade(t, c.line, 0, 0.5))} />
+                    <Text style={{ color: C.sub, fontSize: 12, marginHorizontal: 6 }}>अंत {c.fadeOut} s</Text>
+                    <Btn small kind="ghost" label="−" onPress={() => edit((t) => bumpCueFade(t, c.line, 1, -0.5))} />
+                    <View style={{ width: 4 }} />
+                    <Btn small kind="ghost" label="+" onPress={() => edit((t) => bumpCueFade(t, c.line, 1, 0.5))} />
+                  </View>
+                  {Object.keys(parseFx(getCueFx(M.text, c.line))).filter((k) => typeof parseFx(getCueFx(M.text, c.line))[k] === 'number').map((k) => (
+                    <View key={k} style={{ flexDirection: 'row', alignItems: 'center', marginTop: 4 }}>
+                      <Text style={{ color: C.accent, fontSize: 12, marginRight: 6 }}>{k} {parseFx(getCueFx(M.text, c.line))[k]}</Text>
+                      <Btn small kind="ghost" label="−" onPress={() => edit((t) => bumpFx(t, c.line, k, -1))} />
+                      <View style={{ width: 4 }} />
+                      <Btn small kind="ghost" label="+" onPress={() => edit((t) => bumpFx(t, c.line, k, 1))} />
+                    </View>
+                  ))}
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', marginTop: 6 }}>
+                    {FX_CHIPS.map(([lab, tok]) => (<Chip key={tok} label={lab} active={getCueFx(M.text, c.line).split(/\s+/).includes(tok)} onPress={() => toggleFx(c.line, tok)} />))}
+                  </View>
+                  <View style={{ flexDirection: 'row', marginTop: 6 }}>
+                    {/^synth_/i.test(c.files[0]) ? (<View style={{ marginRight: 6 }}><Btn small kind="ghost" label="दूसरा रूप" onPress={() => edit((t) => setCueSeed(t, c.line, 1 + Math.floor(Math.random() * 999)))} /></View>) : null}
+                    <Btn small kind="ghost" label="यह cue हटाओ" onPress={() => removeCue(c.line)} />
+                  </View>
+                </View>
+              ) : null}
             </View>
           ))}
+          <View style={{ marginTop: 10 }}>
+            <Btn kind="ghost" label={addOpen ? 'जोड़ना बंद करो' : '+ लाइब्रेरी से आवाज़ जोड़ो'} onPress={() => setAddOpen(!addOpen)} />
+            {addOpen ? (
+              <View>
+                <TextInput value={addTime} onChangeText={setAddTime} keyboardType="decimal-pad" placeholder="समय सेकंड में, जैसे 12.4" placeholderTextColor={C.sub}
+                  style={{ color: C.text, borderWidth: 1, borderColor: C.border, borderRadius: 10, padding: 8, marginTop: 6 }} />
+                <TextInput value={addFilter} onChangeText={setAddFilter} autoCapitalize="none" placeholder="नाम से छाँटो" placeholderTextColor={C.sub}
+                  style={{ color: C.text, borderWidth: 1, borderColor: C.border, borderRadius: 10, padding: 8, marginTop: 6 }} />
+                {library.filter((it) => it.name.toLowerCase().includes(addFilter.trim().toLowerCase())).slice(0, 12).map((it) => (
+                  <View key={it.name} style={{ marginTop: 4 }}><Btn small kind="ghost" label={it.name + ' [' + (TYPE_HI[it.type] || it.type) + ']'} onPress={() => addCueFrom(it)} /></View>
+                ))}
+              </View>
+            ) : null}
+          </View>
+        </Card>
+      ) : null}
+
+      {check && check.resolved.length ? (
+        <Card>
+          <H>सुधार का चक्र</H>
+          <Sub>हर चक्र: रिपोर्ट बनाओ, AI को दो, उसकी सुधरी लाइनें ऊपर बदलो, फिर नई रिपोर्ट। चेतावनियाँ 0 हों तो रुक जाइए।</Sub>
+          <Text style={{ color: C.text, marginTop: 6 }}>{M.reportText ? '✓' : '○'} 1. रिपोर्ट बनी{M.reportText ? ' (' + M.reportFlags + ' चेतावनियाँ)' : ''}</Text>
+          <Text style={{ color: C.text, marginTop: 2 }}>{M.reportText && M.reportFlags ? '○' : M.reportText ? '✓' : '○'} 2. {M.reportFlags ? 'रिपोर्ट AI को दो और सुधरी लाइनें लाओ' : 'कोई सुधार बाकी नहीं'}</Text>
+          <Text style={{ color: C.text, marginTop: 2 }}>○ 3. सुधरी लाइनें ऊपर cue sheet में चिपकाओ, फिर "रिपोर्ट दोबारा बनाओ"</Text>
+          {(M.flagHistory || []).length > 1 ? <Text style={{ color: C.sub, marginTop: 6, fontSize: 12 }}>चेतावनियाँ चक्र दर चक्र: {(M.flagHistory || []).join(' → ')}</Text> : null}
+          <Btn label={!M.reportText ? 'चक्र शुरू: रिपोर्ट बनाओ' : M.reportFlags ? 'अगला कदम: रिपोर्ट + निर्देश कॉपी करो' : 'सब ठीक है, रिपोर्ट दोबारा जाँचो'} onPress={!M.reportText || !M.reportFlags ? makeReport : copyReport} disabled={!!repBusy || !p.info} />
+        </Card>
+      ) : null}
+
+      {check && check.resolved.length ? (
+        <Card>
+          <H>आवाज़ की रिपोर्ट (AI के लिए)</H>
+          <Sub>बोली, संगीत और SFX का ज़ोर हर 0.1 सेकंड पर नापकर हर cue की जाँच होती है: बहुत धीमी, बोली को दबाती, संगीत बोली के नीचे ज़्यादा तेज़ आदि। इसे AI को देकर सुधरी लाइनें माँगिए।</Sub>
+          <Btn label={M.reportText ? 'रिपोर्ट दोबारा बनाओ' : 'रिपोर्ट बनाओ'} onPress={makeReport} disabled={!!repBusy || !p.info} />
+          {repBusy ? (<View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 4 }}><ActivityIndicator color={C.accent} /><Text style={{ color: C.sub, marginLeft: 8, flex: 1 }}>{repBusy}</Text></View>) : null}
+          {M.reportText ? (
+            <View>
+              <Text style={{ color: M.reportFlags ? C.warn : C.ok, marginTop: 6, fontWeight: '600' }}>{M.reportFlags ? M.reportFlags + ' चेतावनियाँ' : 'कोई चेतावनी नहीं'}{M.prevFlags != null ? ' (पिछली रिपोर्ट में ' + M.prevFlags + ')' : ''}</Text>
+              {(M.reportRows || []).filter((r) => r.flags.length).slice(0, 12).map((r) => (
+                <Text key={r.line} style={{ color: C.sub, fontSize: 12, marginTop: 3 }}>लाइन {r.line} ({formatTime(r.start)}): {r.flags.join('; ')}</Text>
+              ))}
+              <Btn label="रिपोर्ट + निर्देश कॉपी करो" onPress={copyReport} />
+              <Sub>रिपोर्ट आपके मौजूदा cue और volume के हिसाब से बनी है। cue बदलें तो दोबारा बनाइए।</Sub>
+            </View>
+          ) : null}
+        </Card>
+      ) : null}
+
+      {check && check.parsed.cues.some((c) => c.type === 'sfx') ? (
+        <Card>
+          <H>हलचल के पल से मिलाओ</H>
+          {!p.analysis || !(p.analysis.moments && p.analysis.moments.length || (p.analysis.cuts || []).length) ? (
+            <Sub>इसके लिए वीडियो टैब में "विश्लेषण" (नया) चलाना होगा, ताकि कट और हलचल के सटीक पल मिलें।</Sub>
+          ) : snaps.length ? (
+            <View>
+              <Sub>ये SFX किसी कट या हलचल के पल से 0.4 सेकंड के अंदर हैं। उन्हें ठीक उसी पल पर ले जाने का सुझाव:</Sub>
+              {snaps.slice(0, 30).map((x) => (<Text key={x.line} style={{ color: C.text, fontSize: 12, marginTop: 3 }}>लाइन {x.line} · {x.file}: {formatTimeP(x.from)} → {formatTimeP(x.to)} ({x.delta > 0 ? '+' : ''}{x.delta} s)</Text>))}
+              <Btn label={'सब ' + snaps.length + ' लगाओ'} onPress={applySnaps} />
+            </View>
+          ) : <Sub>कोई SFX किसी कट/हलचल के पल से 0.05 सेकंड से ज़्यादा दूर नहीं मिला (या आसपास कोई पल नहीं है)।</Sub>}
         </Card>
       ) : null}
 
@@ -442,6 +629,7 @@ export default function MixScreen({ project: p, setProject, projectId, library, 
             <View>
               <Sub>{M.syncSheets.length} चित्र तैयार। पहले चित्र गैलरी में सेव करें, फिर संदेश कॉपी करें।</Sub>
               <Btn label="चित्र गैलरी में सेव करो" onPress={saveSync} />
+              {M.syncSheets.map((u, i) => (<Btn key={u} kind="ghost" small label={'चित्र ' + (i + 1) + ' सीधे शेयर करो (AI ऐप में)'} onPress={() => shareImage(u)} />))}
               <Btn label="जाँच का संदेश कॉपी करो" onPress={copySyncMsg} />
             </View>
           ) : null}
@@ -521,6 +709,7 @@ export default function MixScreen({ project: p, setProject, projectId, library, 
         <Row label="कुल आवाज़ बराबर करो (-16 LUFS)" value={normalize} onChange={setNormalize} />
         <Row label="फ़ोन के स्पीकर के लिए मिक्स" value={phone} onChange={setPhone} />
         <Row label="फ़ाइल की शुरुआत की चुप्पी अपने आप काटो" value={trim} onChange={setTrim} />
+        <Row label="हर फ़ाइल का ज़ोर बराबर करो (gain staging)" value={M.level !== false} onChange={(v) => setM({ level: v })} />
         <Btn
           label={check && check.resolved.length ? 'मिक्स बनाओ (' + check.found.length + ' आवाज़ों के साथ)' : 'मिक्स बनाओ'}
           onPress={mix} disabled={busy || !check || !check.resolved.length || !p.info}
@@ -540,6 +729,14 @@ export default function MixScreen({ project: p, setProject, projectId, library, 
           <Sub>ऊपर "वीडियो" वाले कार्ड में चलाकर देखिए कि आवाज़ें सही लगी हैं या नहीं। कहीं आवाज़ ज़्यादा या कम लगे तो cue sheet की उस लाइन का volume बदलकर दोबारा मिक्स करें।</Sub>
           <Btn label="गैलरी में सेव करो" onPress={saveOut} />
           <Btn kind="ghost" label="शेयर करो" onPress={shareOut} />
+          <Text style={{ color: C.text, marginTop: 10, fontWeight: '600' }}>कुल आवाज़ का लक्ष्य (LUFS)</Text>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', marginTop: 4 }}>
+            {[-14, -16, -18].map((v) => (<Chip key={v} label={String(v)} active={(M.lufs || -16) === v} onPress={() => setM({ lufs: v })} />))}
+          </View>
+          <Sub>लक्ष्य अगली मिक्स से लागू होगा ("आवाज़ें बराबर करो" चालू हो तब)। YouTube लगभग -14 पर बराबर करता है, -16 थोड़ा सुरक्षित है।</Sub>
+          <Btn kind="ghost" label={loudBusy ? 'नाप रहा हूँ…' : 'तैयार मिक्स का स्तर नापो'} onPress={measureLoud} disabled={loudBusy} />
+          {M.loud ? (<View><Text style={{ color: C.text, marginTop: 6 }}>{M.loud.lufs} LUFS · peak {M.loud.peak} dB · ऊँच-नीच {M.loud.lra} LU</Text>
+            {verdictHi(M.loud, M.lufs || -16).map((x, i) => (<Text key={i} style={{ color: C.sub, fontSize: 12, marginTop: 2 }}>• {x}</Text>))}</View>) : null}
         </Card>
       ) : null}
 
@@ -558,6 +755,8 @@ export default function MixScreen({ project: p, setProject, projectId, library, 
             <Chip label="जैसी है वैसी" active={!rFps} onPress={() => setM({ rFps: 0 })} />
           </View>
           {target ? <Sub>नतीजा: {target.w}×{target.h} · {rFps || (p.info.fps ? Math.round(p.info.fps) : 30)} fps · MP4{upscale ? '\nध्यान: आपकी वीडियो ' + p.info.width + '×' + p.info.height + ' की है। इसे बड़ा करने से फ़ाइल भारी होगी पर तस्वीर ज़्यादा साफ़ नहीं होगी।' : ''}{sizeInfo.key === '2160' ? '\n4K में समय और जगह ज़्यादा लगती है, कुछ फ़ोन में यह चल भी न पाए।' : ''}</Sub> : null}
+          <Sub>{BG.available ? 'पृष्ठभूमि में काम: चालू। रेंडर/मिक्स के दौरान नोटिफ़िकेशन दिखेगा और आप दूसरे ऐप में जा सकते हैं।' : 'पृष्ठभूमि में काम: इस build में उपलब्ध नहीं। काम पूरा होने तक Syncora खुला रखिए।'}</Sub>
+          {BG.available ? <Btn small kind="ghost" label="बैटरी की रोक हटाने की सेटिंग खोलो (कुछ फ़ोन में ज़रूरी)" onPress={() => Linking.sendIntent('android.settings.IGNORE_BATTERY_OPTIMIZATION_SETTINGS').catch(() => Linking.openSettings())} /> : null}
           <Btn label={'रेंडर करो (' + sizeInfo.label + (rFps ? ', ' + rFps + ' fps' : '') + ')'} onPress={render} disabled={rBusy || !p.info} />
           {rBusy ? (<View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 6 }}><ActivityIndicator color={C.accent} /><Text style={{ color: C.sub, marginLeft: 8 }}>रेंडर हो रहा है… {Math.round(rProg * 100)}%</Text></View>) : null}
           {rErr ? <Text style={{ color: C.danger, marginTop: 8, fontSize: 12 }}>{rErr}</Text> : null}

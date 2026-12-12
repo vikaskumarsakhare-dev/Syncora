@@ -39,6 +39,14 @@ function formatTime(sec) {
   return (h ? h + ':' : '') + mm + ':' + String(r).padStart(2, '0');
 }
 
+/** समय एक दशमलव तक: 4.25 -> "0:04.3" (cue का छोटा बदलाव भी दिखे) */
+function formatTimeP(sec) {
+  if (!isFinite(sec)) return '0:00.0';
+  const t = Math.max(0, Math.round(sec * 10) / 10);
+  const m = Math.floor(t / 60), r = t - m * 60;
+  return m + ':' + (r < 10 ? '0' : '') + r.toFixed(1);
+}
+
 function parseVolumeDb(s, type) {
   const t = String(s == null ? '' : s).trim().toLowerCase();
   if (!t || t === '-') return DEFAULT_DB[type];
@@ -60,6 +68,27 @@ function parseFade(s, type) {
   if (!parts.length || parts.some((x) => !isFinite(x) || x < 0)) return null;
   return parts.length === 1 ? [parts[0], parts[0]] : [parts[0], parts[1]];
 }
+
+
+const FX_KEYS = { lowcut: [20, 2000], highcut: [1000, 16000], bass: [-12, 12], treble: [-12, 12], reverb: [0, 1], echo: [0, 1], pitch: [-12, 12], pan: [-1, 1], distance: [0, 1] };
+const FX_FLAGS = ['reverse', 'comp'];
+/** "lowcut=200 reverb=0.3 pitch=-2 reverse" -> {lowcut:200, reverb:0.3, pitch:-2, reverse:true} or {error} */
+function parseFx(text) {
+  const out = {};
+  const t = String(text == null ? '' : text).trim();
+  if (!t || t === '-') return out;
+  for (const tok of t.split(/[\s,;]+/).filter(Boolean)) {
+    const low = tok.toLowerCase();
+    if (FX_FLAGS.includes(low)) { out[low] = true; continue; }
+    const m = low.match(/^([a-z]+)\s*=\s*(-?\d+(?:\.\d+)?)$/);
+    if (!m || !FX_KEYS[m[1]]) return { error: 'fx "' + tok + '" समझ नहीं आया (चलते हैं: ' + Object.keys(FX_KEYS).join(', ') + ', ' + FX_FLAGS.join(', ') + ')' };
+    const [lo, hi] = FX_KEYS[m[1]];
+    out[m[1]] = Math.min(hi, Math.max(lo, parseFloat(m[2])));
+  }
+  return out;
+}
+
+const LEVEL_REF_DB = -14; // ears.peakDb (30 ms RMS का सबसे तेज़ हिस्सा) इस स्तर पर लाया जाता है
 
 function parseSpeed(s) {
   const t = String(s == null ? '' : s).trim().toLowerCase();
@@ -148,8 +177,10 @@ function parseCueSheet(text, opts) {
     const anchor = (p[9] || '').toLowerCase();
     if (anchor && anchor !== '-' && anchor !== 'peak' && anchor !== 'onset') { errors.push({ line: n, message: 'anchor "peak" या "onset" होना चाहिए: "' + p[9] + '"', text: raw }); return; }
     if (end !== null && end !== 'END' && end <= start) { errors.push({ line: n, message: 'end, start के बाद होना चाहिए', text: raw }); return; }
+    const fx = parseFx(p[10]);
+    if (fx.error) { errors.push({ line: n, message: fx.error, text: raw }); return; }
 
-    cues.push({ line: n, start, end, type, files, volumeDb, fadeIn: fade[0], fadeOut: fade[1], speed, offsetSec, from, anchor: anchor === 'peak' ? 'peak' : 'onset' });
+    cues.push({ line: n, start, end, type, files, volumeDb, fadeIn: fade[0], fadeOut: fade[1], speed, offsetSec, from, anchor: anchor === 'peak' ? 'peak' : 'onset', fx });
   });
   return { cues, needs, errors, notes, scores };
 }
@@ -198,6 +229,11 @@ function resolveCues(cues, opts) {
     if (end != null) end = Math.min(end, duration);
     if (start >= duration) { warnings.push('लाइन ' + c.line + ': start वीडियो की लंबाई से बाहर है, छोड़ दिया'); continue; }
     if (end != null && end <= start) { warnings.push('लाइन ' + c.line + ': अवधि शून्य हो गई, छोड़ दिया'); continue; }
+    // gain staging: हर फ़ाइल का सबसे तेज़ हिस्सा एक जैसे स्तर पर लाओ, ताकि cue का volume सच में बराबरी से काम करे
+    let gainDb = 0;
+    if (opts.levelMatch && chosen.ears && !chosen.ears.failed && !chosen.ears.silent && isFinite(chosen.ears.peakDb)) {
+      gainDb = Math.max(-24, Math.min(24, Math.round((LEVEL_REF_DB - chosen.ears.peakDb) * 10) / 10));
+    }
     let from = c.from || 0;
     if (c.anchor === 'peak' && !(from > 0)) {
       const e = chosen.ears;
@@ -214,7 +250,7 @@ function resolveCues(cues, opts) {
     }
     resolved.push({
       line: c.line, type: c.type, start, end, filePath: chosen.path || null, uri: chosen.uri || null, fileName: chosen.name || chosenName,
-      volumeDb: c.volumeDb, fadeIn: c.fadeIn, fadeOut: c.fadeOut, speed: c.speed, from,
+      volumeDb: c.volumeDb, fadeIn: c.fadeIn, fadeOut: c.fadeOut, speed: c.speed, from, fx: c.fx || {}, gainDb, ears: chosen.ears || null,
     });
   }
   return { resolved, missing, warnings };
@@ -242,5 +278,110 @@ function shiftCueLine(text, lineNo, deltaSec) {
   return lines.join('\n');
 }
 
+
+function splitCueLine(raw) {
+  const lead = raw.match(/^\s*\|?\s*/)[0];
+  let body = raw.slice(lead.length).replace(/\|\s*$/, '');
+  return { lead, parts: body.split('|') };
+}
+/** fx कॉलम (11वाँ) का मौजूदा टेक्स्ट */
+function getCueFx(text, lineNo) {
+  const lines = String(text || '').split(/\r?\n/);
+  const raw = lines[lineNo - 1];
+  if (raw == null) return '';
+  const { parts } = splitCueLine(raw);
+  return (parts[10] || '').trim();
+}
+/** fx कॉलम का टेक्स्ट बदलो; ज़रूरत हो तो बीच के खाली कॉलम जोड़ देता है */
+function setCueFx(text, lineNo, fxText) {
+  const lines = String(text || '').split(/\r?\n/);
+  const i = lineNo - 1;
+  if (i < 0 || i >= lines.length) return text;
+  const { lead, parts } = splitCueLine(lines[i]);
+  if (parts.length < 4) return text;
+  while (parts.length < 11) parts.push(' ');
+  parts[10] = ' ' + String(fxText || '').trim() + ' ';
+  lines[i] = (lead || '') + parts.join('|');
+  return lines.join('\n');
+}
+/** "reverb=0.4" या "reverse" जैसा एक टुकड़ा चालू/बंद करो (उसी नाम का पुराना मान बदल जाता है) */
+function toggleFxToken(text, lineNo, token) {
+  const key = String(token).split('=')[0].toLowerCase();
+  const cur = getCueFx(text, lineNo).split(/[\s,;]+/).filter(Boolean);
+  const same = cur.find((x) => x.split('=')[0].toLowerCase() === key);
+  let next;
+  if (same && same.toLowerCase() === String(token).toLowerCase()) next = cur.filter((x) => x !== same);
+  else next = cur.filter((x) => x.split('=')[0].toLowerCase() !== key).concat([token]);
+  return setCueFx(text, lineNo, next.join(' '));
+}
+
+const FX_DEFAULT = { distance: 0.5, reverb: 0.3, echo: 0.3, bass: 4, treble: 4, lowcut: 150, highcut: 6000, pitch: 0, pan: 0 };
+const FX_STEP = { distance: 0.1, reverb: 0.1, echo: 0.1, bass: 1, treble: 1, lowcut: 50, highcut: 500, pitch: 1, pan: 0.1 };
+const r2c = (x) => Math.round(x * 100) / 100;
+
+function editParts(text, lineNo, fn) {
+  const lines = String(text || '').split(/\r?\n/);
+  const i = lineNo - 1;
+  if (i < 0 || i >= lines.length) return text;
+  const { lead, parts } = splitCueLine(lines[i]);
+  if (parts.length < 4) return text;
+  while (parts.length < 11) parts.push(' ');
+  fn(parts);
+  lines[i] = (lead || '') + parts.join('|');
+  return lines.join('\n');
+}
+/** cue का ज़ोर (dB) delta से बदलो */
+function bumpCueVolume(text, lineNo, delta) {
+  return editParts(text, lineNo, (parts) => {
+    const type = parts[2].trim().toLowerCase();
+    const cur = parseVolumeDb(parts[4], type);
+    const base = isFinite(cur) ? cur : DEFAULT_DB[type] || -8;
+    parts[4] = ' ' + Math.round(Math.max(-60, Math.min(12, base + delta)) * 10) / 10 + ' ';
+  });
+}
+/** fade-in (which=0) या fade-out (which=1) सेकंड delta से बदलो */
+function bumpCueFade(text, lineNo, which, delta) {
+  return editParts(text, lineNo, (parts) => {
+    const type = parts[2].trim().toLowerCase();
+    const cur = parseFade(parts[5], type) || (DEFAULT_FADE[type] || [0, 0]).slice();
+    cur[which] = Math.round(Math.max(0, Math.min(10, cur[which] + delta)) * 10) / 10;
+    parts[5] = ' ' + cur[0] + '/' + cur[1] + ' ';
+  });
+}
+/** fx के किसी अंक वाले असर को ± करो (नहीं था तो डिफ़ॉल्ट से शुरू) */
+function bumpFx(text, lineNo, key, dir) {
+  const fx = parseFx(getCueFx(text, lineNo));
+  if (fx.error || !FX_KEYS[key]) return text;
+  const [lo, hi] = FX_KEYS[key];
+  const cur = fx[key] !== undefined ? fx[key] : FX_DEFAULT[key];
+  const nv = r2c(Math.max(lo, Math.min(hi, cur + dir * FX_STEP[key])));
+  return toggleFxToken(text, lineNo, key + '=' + nv) === text ? text : setCueFx(text, lineNo, Object.keys(Object.assign({}, fx, { [key]: nv })).map((k) => (fx[k] === true && k !== key ? k : k + '=' + (k === key ? nv : fx[k]))).join(' '));
+}
+/** cue की लाइन हटाओ */
+function removeCueLine(text, lineNo) {
+  const lines = String(text || '').split(/\r?\n/);
+  if (lineNo < 1 || lineNo > lines.length) return text;
+  lines.splice(lineNo - 1, 1);
+  return lines.join('\n');
+}
+/** नई cue लाइन आख़िर में जोड़ो */
+function appendCueLine(text, line) {
+  const t = String(text || '').replace(/\s+$/, '');
+  return (t ? t + '\n' : '') + line;
+}
+/** SYNTH वाली cue की आवाज़ का दूसरा रूप (seed बदलकर) */
+function setCueSeed(text, lineNo, seed) {
+  return editParts(text, lineNo, (parts) => {
+    const toks = parts[3].split(/\s*;\s*/);
+    const first = toks[0].trim();
+    const sp = SYNTH.parseSynthToken(first) || SYNTH.parseSynthName(first.replace(/\s+/g, ''));
+    if (!sp) return;
+    const params = Object.assign({}, sp.params, { seed });
+    toks[0] = 'SYNTH:' + sp.kind + Object.keys(params).sort().map((k) => ' ' + k + '=' + params[k]).join('');
+    parts[3] = ' ' + toks.join('; ') + ' ';
+  });
+}
+
 module.exports = {
-  shiftCueLine, parseTime, formatTime, parseCueSheet, resolveCues, findInLibrary, norm, TYPE_ALIASES, DEFAULT_DB };
+  bumpCueVolume, bumpCueFade, bumpFx, removeCueLine, appendCueLine, setCueSeed, FX_KEYS,
+  formatTimeP, getCueFx, setCueFx, toggleFxToken, parseFx, LEVEL_REF_DB, shiftCueLine, parseTime, formatTime, parseCueSheet, resolveCues, findInLibrary, norm, TYPE_ALIASES, DEFAULT_DB };

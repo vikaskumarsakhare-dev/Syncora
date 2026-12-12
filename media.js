@@ -3,7 +3,7 @@ import { run } from './ffmpeg';
 import { cacheDir, toPath, readText, remove } from './fs';
 import {
   buildSceneScanArgs, buildSilenceArgs, parseSceneScores, detectCuts, buildScenes,
-  parseSilence, activeSegments, pickFrameTimes,
+  parseSilence, activeSegments, pickFrameTimes, detectMoments,
 } from '../core/analysis';
 
 /** Measures cuts, motion and silent gaps with ffmpeg. All numbers; no AI. */
@@ -34,7 +34,8 @@ export async function analyzeVideo(videoPath, info, onStep, opts) {
     }
   }
   const frameTimes = pickFrameTimes(info.duration, cuts, { maxFrames: (opts && opts.maxFrames) || 100, every: (opts && opts.every) || 4 });
-  return { cuts, scenes, silences, activeSegs, frameTimes, scoreCount: scores.length };
+  const moments = detectMoments(scores, cuts);
+  return { cuts, moments, scenes, silences, activeSegs, frameTimes, scoreCount: scores.length };
 }
 
 /** One small picture per timestamp (native thumbnail extractor, no ffmpeg needed). */

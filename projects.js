@@ -8,7 +8,7 @@ const INDEX = ROOT + 'index.json';
 export const DEFAULT_MIX = {
   text: '', checked: false, duck: true, normalize: true, phone: false, trim: true,
   outUri: null, showMixed: true, autoRes: [],
-  rSize: '1080', rFps: 30, renderUri: null, renderLabel: '', syncSheets: null, nudge: 0.25,
+  rSize: '1080', rFps: 30, renderUri: null, renderLabel: '', syncSheets: null, nudge: 0.25, level: true, reportText: '', reportFlags: 0, reportRows: null, prevFlags: null, flagHistory: [], lufs: -16, loud: null,
 };
 export const EMPTY_PROJECT = {
   videoUri: null, videoPath: null, fileName: '', info: null, analysis: null,

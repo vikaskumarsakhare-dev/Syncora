@@ -1,6 +1,9 @@
 import React, { useState } from 'react';
 import { View, Text, TextInput, ScrollView, ActivityIndicator, Alert } from 'react-native';
 import * as DocumentPicker from 'expo-document-picker';
+import * as ImagePicker from 'expo-image-picker';
+import * as Sharing from 'expo-sharing';
+import * as BG from '../native/background';
 import * as Clipboard from 'expo-clipboard';
 import * as MediaLibrary from 'expo-media-library';
 import { Card, H, Sub, Btn, Chip, C } from './theme';
@@ -23,14 +26,35 @@ export default function AnalyzeScreen({ project: p, setProject, library, project
   const [dense, setDense] = useState(true); // हर 2 सेकंड पर तस्वीर (आवाज़-तस्वीर मिलान बेहतर)
   const patch = (x) => setProject((old) => Object.assign({}, old, x));
 
+  // फ़ाइल से चुनना
   async function pickVideo() {
     try {
       // copyToCacheDirectory: false, क्योंकि cache को Android कभी भी मिटा देता है
       const res = await DocumentPicker.getDocumentAsync({ type: 'video/*', copyToCacheDirectory: false });
       if (res.canceled || !res.assets || !res.assets.length) return;
+      await useVideo(res.assets[0].uri, res.assets[0].name);
+    } catch (e) {
+      setBusy('');
+      Alert.alert('वीडियो नहीं खुली', e.message || String(e));
+    }
+  }
+  // गैलरी से चुनना
+  async function pickFromGallery() {
+    try {
+      const res = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['videos'], allowsEditing: false, quality: 1 });
+      if (res.canceled || !res.assets || !res.assets.length) return;
       const a = res.assets[0];
+      await useVideo(a.uri, a.fileName || ('gallery_video' + (extOf(a.uri) || '.mp4')));
+    } catch (e) {
+      setBusy('');
+      Alert.alert('गैलरी से वीडियो नहीं आई', e.message || String(e));
+    }
+  }
+  function useVideo(...a) { return BG.keepAlive('वीडियो रखी जा रही है', () => useVideoImpl(...a)); }
+  async function useVideoImpl(uri, name) {
+    try {
       setBusy('वीडियो प्रोजेक्ट में रख रहा हूँ… (बड़ी हो तो कुछ देर लगेगी)');
-      const dest = await copyIntoProject(projectId, a.uri, 'video' + (extOf(a.name) || '.mp4'));
+      const dest = await copyIntoProject(projectId, uri, 'video' + (extOf(name) || '.mp4'));
       if (p.videoUri && p.videoUri !== dest) await remove(p.videoUri);
       setBusy('वीडियो पढ़ रहा हूँ…');
       const path = toPath(dest);
@@ -38,17 +62,18 @@ export default function AnalyzeScreen({ project: p, setProject, library, project
       if (p.mix && p.mix.outUri) await remove(p.mix.outUri);
       if (p.mix && p.mix.renderUri) await remove(p.mix.renderUri);
       setProject((old) => Object.assign({}, old, {
-        videoUri: dest, videoPath: path, fileName: a.name, info, analysis: null, sheets: null, sheetTimes: null, notes: {},
-        videoMissing: false, mix: Object.assign({}, DEFAULT_MIX, old.mix || {}, { outUri: null, autoRes: [], renderUri: null, renderLabel: '', syncSheets: null }),
+        videoUri: dest, videoPath: path, fileName: name, info, analysis: null, sheets: null, sheetTimes: null, notes: {},
+        videoMissing: false, mix: Object.assign({}, DEFAULT_MIX, old.mix || {}, { outUri: null, autoRes: [], renderUri: null, renderLabel: '', syncSheets: null, reportText: '', reportFlags: 0, reportRows: null, prevFlags: null }),
       }));
-      if (onNameHint) onNameHint(a.name);
+      if (onNameHint) onNameHint(name);
     } catch (e) {
       Alert.alert('वीडियो नहीं खुली', e.message || String(e));
     }
     setBusy('');
   }
 
-  async function analyze() {
+  function analyze(...a) { return BG.keepAlive('वीडियो का विश्लेषण हो रहा है', () => analyzeImpl(...a)); }
+  async function analyzeImpl() {
     try {
       const an = await analyzeVideo(p.videoPath, p.info, setBusy, dense ? { every: 2, maxFrames: 160 } : { every: 4, maxFrames: 100 });
       setBusy('तस्वीरें निकाल रहा हूँ…');
@@ -105,7 +130,8 @@ export default function AnalyzeScreen({ project: p, setProject, library, project
     <ScrollView contentContainerStyle={{ padding: 14, paddingBottom: 60 }}>
       <Card>
         <H>1. वीडियो चुनें</H>
-        <Btn label={p.fileName ? 'दूसरी वीडियो चुनें' : 'वीडियो चुनें'} onPress={pickVideo} disabled={!!busy} />
+        <Btn label={p.fileName ? 'गैलरी से दूसरी वीडियो चुनें' : 'गैलरी से वीडियो चुनें'} onPress={pickFromGallery} disabled={!!busy} />
+        <Btn kind="ghost" label={p.fileName ? 'फ़ाइल से दूसरी वीडियो चुनें' : 'फ़ाइल से वीडियो चुनें'} onPress={pickVideo} disabled={!!busy} />
         {p.videoMissing ? <Text style={{ color: C.danger, marginTop: 6 }}>इस प्रोजेक्ट की वीडियो फ़ाइल नहीं मिली। दोबारा चुनिए।</Text> : null}
         {p.info ? (
           <Sub>
@@ -180,6 +206,7 @@ export default function AnalyzeScreen({ project: p, setProject, library, project
           <H>AI को भेजें</H>
           <Sub>पहले चित्र गैलरी में सेव करें, फिर संदेश कॉपी करें। AI में पहले चित्र जोड़िए, फिर संदेश चिपकाइए।</Sub>
           <Btn label="चित्र गैलरी में सेव करो" onPress={saveSheets} />
+          {p.sheets.map((u, i) => (<Btn key={u} kind="ghost" small label={'चित्र ' + (i + 1) + ' सीधे शेयर करो (AI ऐप में)'} onPress={() => Sharing.shareAsync(u, { mimeType: 'image/jpeg' }).catch((e) => Alert.alert('शेयर नहीं हुआ', e.message || String(e)))} />))}
           <Btn label="रिपोर्ट + निर्देश कॉपी करो" onPress={copyMessage} />
           <Sub>लाइब्रेरी की फ़ाइलों के नाम भी रिपोर्ट में जाते हैं। लाइब्रेरी बदलें तो संदेश दोबारा कॉपी करें।</Sub>
         </Card>
